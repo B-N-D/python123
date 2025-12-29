@@ -44,3 +44,6 @@ sample_data/repaired.csv
 *.log
 tmp_*.py
 .DS_Store
+<LeftMouse>__pycache__/
+*.pyc
+
