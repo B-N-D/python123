@@ -1,0 +1,11 @@
+{
+  "sampling_rate_hz": 2000,
+  "frequency_range": {
+    "min": 10,
+    "max": 300
+  },
+  "structure": {
+    "type": "test frame",
+    "height_m": 2.0
+  }
+}

@@ -77,34 +77,69 @@ def validate_csv_data(csv_path: str, expected_fs: float = None, label: str = "Da
     except Exception as e:
         raise ValueError(f"Failed to load {label} data from {csv_path}: {e}")
     
-    # Check 1: NaN values
+    # Check 1: NaN values (ENHANCED - Priority 2)
     if df.isnull().any().any():
-        nan_cols = df.columns[df.isnull().any()].tolist()
-        raise ValueError(f"{label}: NaN values found in columns: {nan_cols}")
+        nan_info = []
+        numeric_cols = df.select_dtypes(include=[np.number]).columns
+        for col in numeric_cols:
+            nan_count = df[col].isnull().sum()
+            if nan_count > 0:
+                nan_rows = df[df[col].isnull()].index.tolist()[:5]
+                nan_info.append(
+                    f"  • Column '{col}': {nan_count} NaN values at rows {nan_rows}"
+                    f"{'...' if len(df[df[col].isnull()]) > 5 else ''}"
+                )
+        raise ValueError(
+            f"{label}: NaN values detected (data corruption or sensor dropout):\n" +
+            "\n".join(nan_info) +
+            f"\nFIX: Check data source, file integrity, or use data cleaning tools."
+        )
     
     # Check 2: Infinite values
     numeric_cols = df.select_dtypes(include=[np.number]).columns
     if np.isinf(df[numeric_cols].values).any():
         raise ValueError(f"{label}: Infinite values detected")
     
-    # Check 3: Minimum length
+    # Check 3: Minimum length and frequency resolution (ENHANCED - Priority 5)
     min_samples = 512
     if len(df) < min_samples:
         raise ValueError(f"{label}: Only {len(df)} samples, need at least {min_samples}")
+    
+    # Enhanced: Check frequency resolution if fs provided
+    if expected_fs is not None:
+        freq_res = expected_fs / len(df)
+        MAX_FREQ_RES = 1.0  # Hz
+        if freq_res > MAX_FREQ_RES:
+            min_samples_needed = int(expected_fs / MAX_FREQ_RES)
+            duration_sec = len(df) / expected_fs
+            min_duration_sec = min_samples_needed / expected_fs
+            raise ValueError(
+                f"{label}: Frequency resolution too coarse: {freq_res:.2f} Hz/bin. "
+                f"Current duration: {duration_sec:.2f} sec ({len(df)} samples). "
+                f"Need resolution <= {MAX_FREQ_RES} Hz, which requires "
+                f"{min_samples_needed} samples ({min_duration_sec:.2f} sec). "
+                f"FIX: Increase data duration or reduce fs."
+            )
     
     # Check 4: Zero variance (dead sensors)
     zero_var_cols = [col for col in numeric_cols if df[col].std() < 1e-10]
     if zero_var_cols:
         warnings.warn(f"{label}: Zero-variance columns detected (dead sensor?): {zero_var_cols}")
     
-    # Check 5: Sampling rate consistency (if time column exists)
+    # Check 5: Sampling rate consistency (if time column exists) - TIGHTENED tolerance
     time_cols = [col for col in df.columns if 'time' in col.lower()]
     if time_cols and expected_fs:
         time_col = time_cols[0]
         dt = np.diff(df[time_col].values)
         measured_fs = 1 / np.mean(dt)
-        if abs(measured_fs - expected_fs) > expected_fs * 0.05:  # 5% tolerance
-            warnings.warn(f"{label}: Expected fs={expected_fs:.1f} Hz, measured={measured_fs:.1f} Hz")
+        tolerance = expected_fs * 0.02  # Tightened from 5% to 2%
+        if abs(measured_fs - expected_fs) > tolerance:
+            raise ValueError(
+                f"{label}: Clock drift detected. Expected fs={expected_fs:.1f} Hz, "
+                f"but measured={measured_fs:.1f} Hz (drift: {abs(measured_fs-expected_fs)/expected_fs*100:.1f}%). "
+                f"Maximum tolerance is 2%. "
+                f"FIX: Check clock synchronization or recalibrate sampling rate."
+            )
     
     # Check 6: Large DC offset
     means = df[numeric_cols].mean()
@@ -113,6 +148,9 @@ def validate_csv_data(csv_path: str, expected_fs: float = None, label: str = "Da
     if large_offset.any():
         offset_cols = means[large_offset].index.tolist()
         warnings.warn(f"{label}: Large DC offset in columns: {offset_cols} - consider detrending")
+    
+    # Check 7: Signal clipping detection (NEW - Priority 4)
+    _detect_signal_clipping(df[numeric_cols].values, label)
     
     return df
 
@@ -220,6 +258,173 @@ def _warn(msg: str):
 
 def _err(msg: str):
     print(f"{Fore.RED}[✗] {msg}{Style.RESET_ALL}")
+
+
+# -------------------------------
+# Critical validation functions (Priority 1-5)
+# -------------------------------
+
+def _validate_sampling_rate(fs: float, max_freq: float, label: str = "Sampling") -> bool:
+    """
+    PRIORITY 1: Enforce minimum sampling rate adequacy.
+    Aliasing produces completely wrong frequencies - must catch this early.
+    """
+    MIN_FS = 100.0  # Hz - minimum for structural dynamics
+    NYQUIST_SAFETY_MARGIN = 0.95  # Use 95% of Nyquist
+    
+    # Check 1: Absolute minimum
+    if fs < MIN_FS:
+        raise ValueError(
+            f"{label} Rate Too Low: fs={fs} Hz is below minimum {MIN_FS} Hz. "
+            f"This is insufficient for structural dynamics analysis. "
+            f"FIX: Increase --fs parameter to at least {MIN_FS} Hz."
+        )
+    
+    # Check 2: Adequate margin to Nyquist
+    nyquist = fs / 2.0
+    safe_nyquist = nyquist * NYQUIST_SAFETY_MARGIN
+    
+    if max_freq > safe_nyquist:
+        raise ValueError(
+            f"{label} Rate Inadequate for Frequency Band: "
+            f"max_freq={max_freq:.1f} Hz exceeds safe limit ({safe_nyquist:.1f} Hz). "
+            f"Nyquist frequency with fs={fs} Hz is {nyquist:.1f} Hz. "
+            f"Aliasing will occur and produce completely wrong frequencies. "
+            f"FIX: Either (1) increase fs to >= {int(2*max_freq/NYQUIST_SAFETY_MARGIN)} Hz, "
+            f"or (2) reduce max_freq to <= {safe_nyquist:.1f} Hz"
+        )
+    
+    return True
+
+
+def _validate_channel_synchronization(accel_data: np.ndarray, fs: float, label: str = "Data") -> bool:
+    """
+    PRIORITY 3: Validate that all channels are approximately synchronous.
+    Out-of-phase channels corrupt mode shapes completely.
+    Checks that peak frequencies occur at same FFT bin across channels.
+    """
+    if accel_data.shape[1] < 2:
+        return True  # Single sensor, trivially synchronous
+    
+    try:
+        # Compute FFT for each channel
+        nfft = _next_pow2(accel_data.shape[0])
+        window = _hann(accel_data.shape[0])
+        peak_bins = []
+        
+        for ch_idx in range(accel_data.shape[1]):
+            X = np.fft.rfft(accel_data[:, ch_idx] * window, n=nfft)
+            peak_bin = np.argmax(np.abs(X))
+            peak_bins.append(peak_bin)
+        
+        # Check if peak indices match (within tolerance)
+        TOLERANCE_BINS = 2
+        peak_range = max(peak_bins) - min(peak_bins)
+        if peak_range > TOLERANCE_BINS:
+            raise ValueError(
+                f"{label}: Multi-Channel Synchronization Issue Detected. "
+                f"Peak frequencies appear at different FFT bins: {peak_bins}. "
+                f"This suggests channels are sampled asynchronously. "
+                f"Mode shapes will be corrupted. "
+                f"FIX: Ensure all sensors are sampled simultaneously with the same clock."
+            )
+    except ValueError:
+        raise
+    except Exception as e:
+        # Don't fail on unexpected errors, just warn
+        pass
+    
+    return True
+
+
+def _detect_signal_clipping(data: np.ndarray, label: str = "Data", threshold_pct: float = 0.1) -> bool:
+    """
+    PRIORITY 4: Detect if signal is saturated/clipped.
+    Clipped signals cause spurious peaks in FFT that confuse mode identification.
+    """
+    for col_idx in range(data.shape[1]):
+        col = data[:, col_idx]
+        col_abs = np.abs(col)
+        
+        # Check 1: Samples at exact max/min (rare in real data, common in clipped)
+        max_val = np.max(col_abs)
+        if max_val > 0:
+            count_at_max = np.sum(np.abs(col_abs - max_val) < 1e-10 * max_val)
+            pct_at_max = 100.0 * count_at_max / len(col)
+            
+            if pct_at_max > threshold_pct:
+                raise ValueError(
+                    f"{label}: Signal Clipping Detected at column {col_idx}. "
+                    f"{count_at_max} samples ({pct_at_max:.2f}%) are at maximum amplitude {max_val:.6e}. "
+                    f"ADC appears to be saturated. "
+                    f"Clipped signals produce spurious peaks and wrong mode identification. "
+                    f"FIX: Reduce excitation level, check sensor calibration, or increase ADC range."
+                )
+        
+        # Check 2: Flat-topped peaks (derivative near zero at peak indicates clipping)
+        try:
+            from scipy.signal import find_peaks as scipy_find_peaks
+            peaks, _ = scipy_find_peaks(col_abs, height=0.9*max_val, distance=5)
+            
+            if len(peaks) > 0:
+                std_col = np.std(col)
+                for peak_idx in peaks[:min(5, len(peaks))]:
+                    if peak_idx > 0 and peak_idx < len(col) - 1:
+                        deriv = abs(col[peak_idx + 1] - col[peak_idx - 1]) / 2
+                        if std_col > 0 and deriv < 1e-6 * std_col:
+                            raise ValueError(
+                                f"{label}: Possible Signal Clipping at column {col_idx}, sample {peak_idx}. "
+                                f"Peak has near-zero derivative (flat-top), suggesting saturation. "
+                                f"Peak amplitude: {col_abs[peak_idx]:.3e}, derivative: {deriv:.3e}. "
+                                f"Clipped signals corrupts mode identification. "
+                                f"FIX: Check if data is saturated and reduce input level."
+                            )
+        except Exception:
+            pass  # Silently skip derivative check if it fails
+    
+    return True
+
+
+def _validate_data_duration(n_samples: int, fs: float, min_freq: float = 1.0, 
+                            label: str = "Data", max_freq: float = None) -> bool:
+    """
+    PRIORITY 5: Validate data duration for adequate frequency resolution.
+    Poor resolution causes modes to merge undetected - wrong mode count and frequencies.
+    """
+    # Check 1: Frequency resolution
+    freq_res = fs / n_samples
+    MAX_FREQ_RES = 1.0  # Hz - need <= 1 Hz resolution for civil structures
+    
+    if freq_res > MAX_FREQ_RES:
+        min_samples_needed = int(fs / MAX_FREQ_RES)
+        duration_sec = n_samples / fs
+        min_duration_sec = min_samples_needed / fs
+        raise ValueError(
+            f"{label}: Frequency Resolution Too Coarse for Modal Analysis. "
+            f"Current: {freq_res:.2f} Hz/bin, duration {duration_sec:.2f} sec ({n_samples} samples). "
+            f"Modes may merge undetected - wrong mode count and frequencies will result. "
+            f"Need resolution <= {MAX_FREQ_RES} Hz, which requires "
+            f"{min_samples_needed} samples ({min_duration_sec:.2f} sec). "
+            f"FIX: Increase data acquisition duration."
+        )
+    
+    # Check 2: Enough cycles for damping estimation
+    min_freq_interest = max(min_freq, 1.0)
+    duration = n_samples / fs
+    cycles_available = duration * min_freq_interest
+    MIN_CYCLES = 10  # Need at least 10 cycles for envelope fitting
+    
+    if cycles_available < MIN_CYCLES:
+        min_duration_needed = MIN_CYCLES / min_freq_interest
+        raise ValueError(
+            f"{label}: Insufficient Data Duration for Damping Estimation. "
+            f"Current: {cycles_available:.1f} cycles at {min_freq_interest:.1f} Hz. "
+            f"With only {n_samples} samples at {fs} Hz = {duration:.2f} sec. "
+            f"Minimum needed: {MIN_CYCLES} cycles = {min_duration_needed:.2f} sec. "
+            f"FIX: Increase data acquisition duration."
+        )
+    
+    return True
 
 
 # -------------------------------
@@ -400,12 +605,28 @@ def extract_modal_parameters(accel_data: np.ndarray, fs: float = DEFAULT_FS,
                              max_modes: int = DEFAULT_MAX_MODES,
                              min_freq: float = DEFAULT_MIN_FREQ,
                              max_freq: float = DEFAULT_MAX_FREQ) -> ModalParameters:
-    """Extract structural modal parameters using signal processing."""
+    """
+    Extract structural modal parameters using signal processing.
+    
+    NOW WITH CRITICAL VALIDATIONS:
+    - Priority 1: Sampling rate adequacy (prevents aliasing)
+    - Priority 3: Multi-channel synchronization (prevents mode shape corruption)
+    - Priority 5: Data duration validation (prevents mode merging)
+    """
     if accel_data.ndim != 2:
         raise ValueError("accel_data must be 2D [samples, sensors]")
     samples, sensors = accel_data.shape
     if samples < 100:
         raise ValueError("Too few samples for analysis (need >= 100)")
+    
+    # PRIORITY 1: Validate sampling rate (prevents aliasing - the most critical!)
+    _validate_sampling_rate(fs, max_freq, label="Data")
+    
+    # PRIORITY 5: Validate data duration (prevent mode merging from poor resolution)
+    _validate_data_duration(samples, fs, min_freq=min_freq, label="Data", max_freq=max_freq)
+    
+    # PRIORITY 3: Validate channel synchronization (prevent mode shape corruption)
+    _validate_channel_synchronization(accel_data, fs, label="Data")
 
     avg_signal = accel_data.mean(axis=1)
     fft = _compute_fft(avg_signal, fs)
